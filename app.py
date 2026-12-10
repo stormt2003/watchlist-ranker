@@ -76,7 +76,7 @@ DEFAULT_WATCHLIST = [
 # Aantal stukken per aandeel/ETF in je portefeuille (uit DEGIRO). In de app kun je ze
 # aanpassen onder 'Aantallen aanpassen'; daar staat ook de regel om hier te plakken.
 DEFAULT_AANTALLEN = {
-    "VWRL.AS": 55, "BESI.AS": 2, "MU": 3, "NFLX": 6, "MSTR": 17, "GOOGL": 1, "NVDA": 26, 
+    "VWRL.AS": 55, "BESI.AS": 2, "MU": 2, "NFLX": 6, "MSTR": 17, "GOOGL": 1, "NVDA": 26, 
     }
 
 
