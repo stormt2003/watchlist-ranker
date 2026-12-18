@@ -2899,27 +2899,47 @@ RAPPORT_VERTRAGING_MND = 3
 KWARTAAL_VERTRAGING_MND = 2  # kwartaalcijfers komen sneller
 # Werkelijke groei: gemiddelde over (maximaal) zoveel recente kwartalen, elk t.o.v. een jaar eerder
 KWARTALEN_GEMIDDELD = 4
-# Minimaal aantal maanden met winst om 'normaal' en de balk te tonen
+# Minimaal aantal maanden met winst om 'normaal' te tonen
 MIN_MAANDEN_VERGELIJKING = 12
-# Verhoudingen: (naam, 'je betaalt X× ...')
-VERHOUDINGEN = {"ev_ebit": ("EV/EBIT", "de bedrijfswinst"), "kw": ("K/W", "de winst"),
-                "p_fcf": ("Koers/vrije kasstroom", "de vrije kasstroom"),
-                "p_b": ("Koers/boekwaarde", "de boekwaarde")}
-# Groeiscore: zoveel procentpunt verwacht boven (onder) ingeprijsd geeft 100 (0); gelijk = 50
+# Verhoudingen die tegen de eigen historie worden gezet
+VERHOUDINGEN = {"ev_ebit": ("EV/EBIT", "de bedrijfswinst"), "kw": ("P/E", "de winst"),
+                "p_fcf": ("P/FCF", "de vrije kasstroom"), "p_b": ("P/B", "de boekwaarde")}
+# Reverse DCF: zoveel procentpunt verwacht boven (onder) ingeprijsd geeft 100 (0); gelijk = 50
 GROEI_BEREIK = 0.25
-# Weging van de eindscore (wordt herschaald als een onderdeel ontbreekt)
-SCORE_GEWICHTEN = {"waarde": 0.25, "kwaliteit": 0.25, "groei": 0.20, "stabiliteit": 0.20,
+
+# --- Eindscore: gewicht per blok (wordt herschaald als een blok ontbreekt) ------------
+SCORE_GEWICHTEN = {"waarde": 0.30, "kwaliteit": 0.20, "groei": 0.20, "stabiliteit": 0.20,
                    "veiligheid": 0.10}
-# Stabiliteit: winst nu ÷ gemiddelde winst. Tot STABIEL_TOT× = 100, vanaf PIEK_VANAF× = 0
+
+# --- Waarde: gewicht per ratio binnen het blok ---------------------------------------
+# P/B alleen bij banken en verzekeraars; vervangt dan P/E, EV/EBIT en P/FCF samen.
+WAARDE_GEWICHTEN = {"peg": 0.35, "fpe": 0.1625, "kw": 0.1625, "ev_ebit": 0.1625,
+                    "p_fcf": 0.1625, "p_b": 0.4875}
+PEG_SCHAAL = (0.3, 2.0)  # Forward PEG: (100 punten, 0 punten), lineair ertussen
+FPE_SCHAAL = (10, 50)    # Forward P/E: (100 punten, 0 punten), lineair ertussen
+
+# --- Groei: gewicht per onderdeel binnen het blok ------------------------------------
+GROEI_GEWICHTEN = {"omzet_verwacht": 0.25, "omzet_werkelijk": 0.25, "eps_verwacht": 0.15,
+                   "eps_werkelijk": 0.15, "dcf": 0.20}
+OMZETGROEI_TOP = 0.40  # omzetgroei: 0% = 0 punten, dit of hoger = 100
+EPSGROEI_TOP = 0.50    # EPS-groei: 0% = 0 punten, dit of hoger = 100
+
+# --- Kwaliteit: gewicht per onderdeel binnen het blok --------------------------------
+KWALITEIT_GEWICHTEN = {"margeniveau": 0.30, "piotroski": 0.175, "mohanram": 0.175,
+                       "roic": 0.175, "margetrend": 0.175}
+# Margeniveau: per marge (0 punten, 100 punten), lineair ertussen; score = gemiddelde
+MARGE_SCHAAL = {"bruto": (0.20, 0.75), "operationeel": (0.0, 0.65), "netto": (0.0, 0.55)}
+ROIC_TOP = 0.20  # ROIC: 0% = 0 punten, dit of hoger = 100
+
+# --- Stabiliteit -----------------------------------------------------------------------
+# Winst nu ÷ gemiddelde winst. Tot STABIEL_TOT× = 100, vanaf PIEK_VANAF× = 0
 STABIEL_TOT, PIEK_VANAF = 1.2, 2.5
 # Verwachten analisten dat een hoge winst aanhoudt, dan wordt de piekmeting verzacht:
 # winstgroei volgend jaar ≥ 0% geeft deze maximale verzachting, −20% of slechter geen.
-# Niet 100%: op een cyclische piek zijn analisten vaak te optimistisch.
 MAX_VERZACHTING = 0.5
 # Schommeling nettomarge (standaardafwijking): tot 2 procentpunt = 100, vanaf 15 = 0
 MARGE_RUSTIG, MARGE_WILD = 0.02, 0.15
-# Mohanram G-score: het origineel vergelijkt met de mediaan van de bedrijfstak. Die
-# vergelijkingsgroep hebben we niet, dus vaste drempels (pas aan naar smaak).
+# Mohanram G-score: vaste drempels (het origineel vergelijkt met de bedrijfstak)
 G_DREMPELS = {"roa": 0.06, "cfo_roa": 0.06, "roa_spreiding": 0.03,
               "groei_spreiding": 0.10, "rd": 0.02, "capex": 0.03}
 
@@ -3506,15 +3526,34 @@ def _fund_veilig(ticker: str):
 
 
 # --- scores ------------------------------------------------------------------------
+# --- scores ------------------------------------------------------------------------
 
 def _lin(x, laag, hoog):
-    """x lineair naar 0–100 (laag -> 0, hoog -> 100)."""
+    """x lineair naar 0–100: laag -> 0, hoog -> 100. Mag ook omgekeerd (laag > hoog),
+    zoals bij de PEG: hoe lager, hoe beter."""
     return None if x is None else max(0.0, min(100.0, (x - laag) / (hoog - laag) * 100))
 
 
 def _telling(tests):
     gedaan = [t for t in (tests or []) if t is not None]
     return sum(gedaan), len(gedaan)
+
+
+def _gewogen(delen: dict, gewichten: dict):
+    """Gewogen gemiddelde van de onderdelen die er zijn. Ontbrekende (None) tellen niet
+    mee; de rest weegt dan naar verhouding zwaarder."""
+    er = {k: v for k, v in delen.items() if v is not None}
+    totaal = sum(gewichten[k] for k in er)
+    return sum(v * gewichten[k] for k, v in er.items()) / totaal if totaal else None
+
+
+def _komma(x: float, dec: int = 2) -> str:
+    return f"{x:.{dec}f}".replace(".", ",")
+
+
+def _pct_cfg(x: float) -> str:
+    """0.175 -> '17,5%' (voor de uitleg)."""
+    return f"{x * 100:g}".replace(".", ",") + "%"
 
 
 def verwachte_groei(f: dict):
@@ -3525,55 +3564,86 @@ def verwachte_groei(f: dict):
     return None, None
 
 
+def verwachte_omzetgroei(f: dict):
+    """Alleen de verwachting van analisten, zonder terugval op de historie."""
+    for k in ("omzet_jr", "omzet_dit_jr"):
+        if f.get(k) is not None:
+            return f[k]
+    return None
+
+
+def forward_peg(f: dict):
+    """(PEG, krimp). PEG = Forward P/E ÷ verwachte winstgroei volgend jaar (in procenten).
+    Verwachten analisten krimp, dan bestaat de PEG niet: krimp = True (telt als 0 punten)."""
+    fpe, groei = f.get("forward_kw"), f.get("winst_jr")
+    if not fpe or groei is None:
+        return None, False
+    if groei <= 0:
+        return None, True
+    return fpe / (groei * 100), False
+
+
+def margeniveau(f: dict):
+    """Gemiddelde van de bruto-, operationele en nettomarge, elk lineair op MARGE_SCHAAL."""
+    delen = [_lin(f.get(f"marge_{m}"), lo, hi) for m, (lo, hi) in MARGE_SCHAAL.items()]
+    delen = [d for d in delen if d is not None]
+    return sum(delen) / len(delen) if delen else None
+
+
 def scores(f: dict) -> dict:
     """Deelscores 0–100, oordelen en de eindscore volgens SCORE_GEWICHTEN."""
     s = {}
-    # waarde
-    # = in hoeveel procent van de maanden het aandeel duurder was dan nu
-    delen = [f[k]["goedkoper"] * 100 for k in VERHOUDINGEN
-             if isinstance(f.get(k), dict) and "goedkoper" in f[k]]
-    s["waarde"] = sum(delen) / len(delen) if delen else None
+    # --- waarde ---
+    peg, krimp = forward_peg(f)
+    w = {"peg": 0.0 if krimp else _lin(peg, PEG_SCHAAL[1], PEG_SCHAAL[0]),
+         "fpe": _lin(f.get("forward_kw"), FPE_SCHAAL[1], FPE_SCHAAL[0])}
+    for k in ("kw", "ev_ebit", "p_fcf", "p_b"):
+        v = f.get(k)
+        # historisch: in hoeveel procent van de maanden het aandeel duurder was dan nu
+        w[k] = v["goedkoper"] * 100 if isinstance(v, dict) and "goedkoper" in v else None
+    s["waarde"] = _gewogen(w, WAARDE_GEWICHTEN)
     s["waarde_label"] = (None if s["waarde"] is None else "goedkoop" if s["waarde"] >= 65
                          else "duur" if s["waarde"] <= 35 else "normaal")
-    # groei
+    # --- groei ---
     verwacht, _ = verwachte_groei(f)
     ing = f.get("ingeprijsd")
+    dcf = None
     if ing is not None and verwacht is not None:
         verschil = verwacht - ing
-        s["groei"] = _lin(verschil, -GROEI_BEREIK, GROEI_BEREIK)
-        s["groei_label"] = "beter" if verschil >= 0.02 else "minder" if verschil <= -0.02 else "gelijk"
-    elif verwacht is not None:
-        s["groei"] = _lin(verwacht, -0.05, 0.20)
-        s["groei_label"] = "sterk" if s["groei"] >= 60 else "zwak" if s["groei"] < 40 else "gemiddeld"
-    else:
-        s["groei"], s["groei_label"] = None, None
-    # kwaliteit
-    delen = []
-    p, n = _telling(f.get("piotroski"))
-    if n >= 5:
-        delen.append(p / n * 100)
+        dcf = _lin(verschil, -GROEI_BEREIK, GROEI_BEREIK)
+        s["dcf_label"] = "beter" if verschil >= 0.02 else "minder" if verschil <= -0.02 else "gelijk"
+    eps_werkelijk = _lin(f.get("eps_groei"), 0.0, EPSGROEI_TOP)
+    if eps_werkelijk is None and f.get("eps_omslag"):
+        eps_werkelijk = 100.0  # van verlies naar winst
+    g = {"omzet_verwacht": _lin(verwachte_omzetgroei(f), 0.0, OMZETGROEI_TOP),
+         "omzet_werkelijk": _lin(f.get("omzetgroei"), 0.0, OMZETGROEI_TOP),
+         "eps_verwacht": _lin(f.get("winst_jr"), 0.0, EPSGROEI_TOP),
+         "eps_werkelijk": eps_werkelijk, "dcf": dcf}
+    s["groei"] = _gewogen(g, GROEI_GEWICHTEN)
+    s["groei_label"] = (None if s["groei"] is None else "sterk" if s["groei"] >= 65
+                        else "zwak" if s["groei"] < 40 else "gemiddeld")
+    # --- kwaliteit ---
+    pg, pn = _telling(f.get("piotroski"))
     if f.get("r40") is not None:
-        # software: Rule of 40 vervangt de Mohanram-score (0 = 0, 20 = 50, 40 of meer = 100)
-        delen.append(_lin(f["r40"], 0.0, 0.40))
+        groeikwaliteit = _lin(f["r40"], 0.0, 0.40)  # software: Rule of 40 i.p.v. Mohanram
     else:
-        g, n = _telling(f.get("mohanram"))
-        if n >= 4:
-            delen.append(g / n * 100)
-    if f.get("rendement_nu") is not None:
-        delen.append(_lin(f["rendement_nu"], 0.0, 0.20))
-    trends = [f.get(f"marge_{m}_trend") for m in ("bruto", "operationeel", "netto")]
-    trends = [x for x in trends if x is not None]
-    if trends:
-        delen.append(50 + 50 * sum(trends) / len(trends))
-    s["kwaliteit"] = sum(delen) / len(delen) if delen else None
+        gm, gn = _telling(f.get("mohanram"))
+        groeikwaliteit = gm / gn * 100 if gn >= 4 else None
+    trends = [t for t in (f.get(f"marge_{m}_trend") for m in MARGE_SCHAAL) if t is not None]
+    kw_delen = {"margeniveau": margeniveau(f),
+                "piotroski": pg / pn * 100 if pn >= 5 else None,
+                "mohanram": groeikwaliteit,
+                "roic": _lin(f.get("rendement_nu"), 0.0, ROIC_TOP),
+                "margetrend": 50 + 50 * sum(trends) / len(trends) if trends else None}
+    s["kwaliteit"] = _gewogen(kw_delen, KWALITEIT_GEWICHTEN)
     s["kwaliteit_label"] = (None if s["kwaliteit"] is None else "sterk" if s["kwaliteit"] >= 65
                             else "zwak" if s["kwaliteit"] < 40 else "gemiddeld")
-    # veiligheid (hoog risico is een label, geen straf: het telt gewoon mee met 10%)
+    # --- veiligheid (hoog risico is een label, geen straf: het telt gewoon mee met 10%) ---
     z = f.get("altman")
     s["veiligheid"] = _lin(z, 1.0, 4.0)
     s["veiligheid_label"] = (None if z is None else "veilig" if z > 2.99
                              else "grijs gebied" if z >= 1.81 else "risico hoog")
-    # stabiliteit: winst t.o.v. eigen gemiddelde, schommeling van de marge, verliesmaanden
+    # --- stabiliteit: winst t.o.v. eigen gemiddelde, schommeling marge, verliesmaanden ---
     delen = []
     p = f.get("piekfactor")
     if f.get("gem_negatief") or (p is not None and p <= 0):
@@ -3594,10 +3664,8 @@ def scores(f: dict) -> dict:
     st_ = s["stabiliteit"]
     s["stabiliteit_label"] = (None if st_ is None else "stabiel" if st_ >= 65 else "wisselend" if st_ >= 40
                               else "piekend" if (p or 0) >= 1.5 else "onrustig")
-    # eindscore, herschaald over de onderdelen die er zijn
-    beschikbaar = {k: w for k, w in SCORE_GEWICHTEN.items() if s.get(k) is not None}
-    s["eind"] = (sum(s[k] * w for k, w in beschikbaar.items()) / sum(beschikbaar.values())
-                 if beschikbaar else None)
+    # --- eindscore, herschaald over de blokken die er zijn ---
+    s["eind"] = _gewogen({b: s.get(b) for b in SCORE_GEWICHTEN}, SCORE_GEWICHTEN)
     return s
 
 
@@ -3627,10 +3695,11 @@ LABEL_KLEUR = {"goedkoop": "groen", "normaal": "geel", "duur": "rood",
                "veilig": "groen", "grijs gebied": "geel", "risico hoog": "rood",
                "stabiel": "groen", "wisselend": "geel", "piekend": "rood", "onrustig": "rood"}
 GROEI_TEKST = {"beter": "beter dan ingeprijsd", "gelijk": "zoals ingeprijsd", "minder": "minder dan ingeprijsd"}
-# Namen in gewone taal (de vakterm staat in 'Hoe lees ik dit?')
-WAARVAN = {"kw": "winst", "ev_ebit": "bedrijfswinst", "p_fcf": "kasstroom", "p_b": "boekwaarde"}
-NAAM = {"kw": "Je betaalt × de winst", "ev_ebit": "Je betaalt × bedrijfswinst",
-        "p_fcf": "Je betaalt × kasstroom", "p_b": "Je betaalt × boekwaarde"}
+# Namen in de cijfertabel: (naam, korte uitleg erachter)
+NAAM = {"kw": ("P/E", "× winst"), "ev_ebit": ("Overnameprijs ÷ bedrijfswinst", ""),
+        "p_fcf": ("Koers ÷ vrije kasstroom", ""), "p_b": ("P/B", "× boekwaarde")}
+DEELSCORES = (("waarde", "Waarde"), ("kwaliteit", "Kwaliteit"), ("groei", "Groei"),
+              ("stabiliteit", "Stabiliteit"), ("veiligheid", "Veiligheid"))
 PIOTROSKI_NAMEN = ["Winst positief", "Kasstroom positief", "Rendement gestegen", "Kasstroom hoger dan winst",
                    "Schuld gedaald", "Liquiditeit verbeterd", "Geen nieuwe aandelen", "Brutomarge gestegen",
                    "Efficiënter (omzet per bezitting)"]
@@ -3655,11 +3724,18 @@ FUND_CSS = """<style>
 .fk table { width: 100%; border-collapse: collapse; table-layout: fixed; font-size: 0.82rem;
             font-variant-numeric: tabular-nums; margin: 0; }
 .fk td { padding: 2px 0; border: none; vertical-align: top; background: none; }
-.fk td.l { opacity: 0.7; width: 44%; }
-.fk td.n { text-align: right; font-weight: 600; width: 22%; }
-.fk td.v { text-align: right; opacity: 0.55; font-size: 0.75rem; width: 34%; }
+.fk td.l { opacity: 0.85; width: 48%; }
+.fk td.n { text-align: right; font-weight: 600; width: 20%; }
+.fk td.v { text-align: right; opacity: 0.55; font-size: 0.75rem; width: 32%; }
 .fk tr { background: none !important; border: none; }
+.fk-h { font-size: 0.7rem; opacity: 0.6; margin-left: 4px; }
 .fk-voet { font-size: 0.7rem; opacity: 0.5; padding-top: 2px; line-height: 1.35; }
+.fk-ds { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 4px; margin-top: 7px; }
+.fk-ds div { background: rgba(128,128,128,0.12); border-radius: 6px; padding: 3px 2px;
+             text-align: center; line-height: 1.2; }
+.fk-ds span { display: block; font-size: 0.62rem; opacity: 0.65; white-space: nowrap;
+              overflow: hidden; text-overflow: ellipsis; }
+.fk-ds b { font-size: 0.9rem; font-weight: 700; font-variant-numeric: tabular-nums; }
 </style>"""
 
 
@@ -3686,7 +3762,8 @@ def _kleur_score(v):
 
 
 def _hoofd_verhouding(f: dict):
-    """De verhouding om in zinnen te gebruiken: winst, anders bedrijfswinst, kasstroom of boekwaarde."""
+    """De historische verhouding om in zinnen te gebruiken: P/E, anders overnameprijs,
+    vrije kasstroom of boekwaarde."""
     for k in ("kw", "ev_ebit", "p_fcf", "p_b"):
         v = f.get(k)
         if isinstance(v, dict) and "goedkoper" in v:
@@ -3702,37 +3779,43 @@ def punten(f: dict, s: dict) -> tuple:
     """Sterke punten en aandachtspunten in gewone taal, belangrijkste eerst.
     Elk punt is (tekst, toelichting)."""
     sterk, let_op = [], []
-    k, v = _hoofd_verhouding(f)
-    zin_waarde = (f"Je betaalt {_maal(v['nu'])} de {WAARVAN[k]}", f"normaal {_maal(v['normaal'])}") if v else None
-    verwacht, bron = verwachte_groei(f)
+    peg, krimp = forward_peg(f)
+    verwacht, _ = verwachte_groei(f)
     ing = f.get("ingeprijsd")
     pio, moh = f.get("piotroski") or [], f.get("mohanram") or []
-    trends = [f.get(f"marge_{m}_trend") for m in ("bruto", "operationeel", "netto")]
+    trends = [f.get(f"marge_{m}_trend") for m in MARGE_SCHAAL]
     z = f.get("altman")
+    mn = margeniveau(f)
+    op_winst = ", op winst" if f.get("ingeprijsd_basis") == "winst" else ""
 
-    # waarde
-    if s.get("waarde_label") == "goedkoop" and zin_waarde:
-        sterk.append(zin_waarde)
-    elif s.get("waarde_label") == "duur" and zin_waarde:
-        let_op.append((zin_waarde[0], zin_waarde[1] + ": duurder dan normaal"))
-    elif any(isinstance(f.get(x), dict) and f[x]["nu"] is not None and "goedkoper" not in f[x]
-             for x in NAAM):
-        let_op.append(("Geen vergelijking met vroeger mogelijk", "te veel maanden met verlies"))
-    if isinstance(f.get("kw"), dict) and f["kw"]["nu_verlies"]:
-        let_op.append(("Het bedrijf maakt nu verlies", "de laatste 12 maanden"))
-    # groei
-    lab = s.get("groei_label")
-    if ing is not None and verwacht is not None:
-        if lab == "beter":
-            sterk.append((f"Verwacht {_p(verwacht, 0, True)} groei, markt rekent op {_p(ing, 0, True)}",
-                          "per jaar" + (", op winst" if f.get("ingeprijsd_basis") == "winst" else "")))
-        elif lab == "minder":
-            let_op.append((f"Markt rekent op {_p(ing, 0, True)}, verwacht maar {_p(verwacht, 0, True)}",
-                           "per jaar" + (", op winst" if f.get("ingeprijsd_basis") == "winst" else "")))
-    elif lab == "sterk":
-        sterk.append(("Sterke verwachte groei", f"{_p(verwacht, 0, True)} per jaar"))
-    elif lab == "zwak":
-        let_op.append(("Weinig groei verwacht", f"{_p(verwacht, 0, True)} per jaar"))
+    # prijs voor groei
+    if krimp:
+        let_op.append(("Analisten verwachten minder winst",
+                       f"volgend jaar {_p(f['winst_jr'], 0, True)}, Forward PEG telt als 0"))
+    elif peg is not None:
+        if peg <= PEG_SCHAAL[0]:
+            sterk.append((f"Forward PEG {_komma(peg)}", "zeer lage prijs voor de groei"))
+        elif peg <= 1:
+            sterk.append((f"Forward PEG {_komma(peg)}", "redelijke prijs voor de groei"))
+        elif peg >= PEG_SCHAAL[1]:
+            let_op.append((f"Forward PEG {_komma(peg)}", "hoge prijs voor de groei"))
+    # groei t.o.v. wat de markt inprijst
+    lab = s.get("dcf_label")
+    if lab == "beter":
+        sterk.append((f"Verwacht {_p(verwacht, 0, True)} groei, markt rekent op {_p(ing, 0, True)}",
+                      "per jaar" + op_winst))
+    elif lab == "minder":
+        let_op.append((f"Markt rekent op {_p(ing, 0, True)}, verwacht maar {_p(verwacht, 0, True)}",
+                       "per jaar" + op_winst))
+    if s.get("groei_label") == "zwak":
+        let_op.append(("Weinig groei", "omzet en winst per aandeel groeien traag"))
+    # marges
+    if mn is not None and mn >= 80:
+        sterk.append(("Topmarges", f"bruto {_p(f.get('marge_bruto'))}, operationeel "
+                                   f"{_p(f.get('marge_operationeel'))}, netto {_p(f.get('marge_netto'))}"))
+    elif mn is not None and mn < 30:
+        let_op.append(("Lage marges", f"operationeel {_p(f.get('marge_operationeel'))}, "
+                                      f"netto {_p(f.get('marge_netto'))}"))
     r40 = f.get("r40")
     if r40 is not None:
         som = f"{r40 * 100:.0f} ({_p(f['r40_groei'])} groei + {_p(f['r40_marge'])} marge)"
@@ -3745,9 +3828,23 @@ def punten(f: dict, s: dict) -> tuple:
         if z > 2.99:
             sterk.append(("Financieel zeer gezond", "laag faillissementsrisico"))
         elif z < 1.81:
-            let_op.append(("Verhoogd faillissementsrisico", f"score {z:.1f}".replace(".", ",")))
+            let_op.append(("Verhoogd faillissementsrisico", f"Altman Z {z:.1f}".replace(".", ",")))
         else:
-            let_op.append(("Faillissementsrisico niet helemaal laag", f"score {z:.1f}".replace(".", ",")))
+            let_op.append(("Faillissementsrisico niet helemaal laag", f"Altman Z {z:.1f}".replace(".", ",")))
+    # waarde t.o.v. de eigen historie
+    k, v = _hoofd_verhouding(f)
+    if v and v["goedkoper"] >= 0.65:
+        sterk.append((f"{NAAM[k][0]} {_maal(v['nu'])}", f"normaal {_maal(v['normaal'])}"))
+    elif v and v["goedkoper"] <= 0.35:
+        let_op.append((f"{NAAM[k][0]} {_maal(v['nu'])}", f"normaal {_maal(v['normaal'])}: duurder dan normaal"))
+    elif v is None and any(isinstance(f.get(x), dict) and f[x]["nu"] is not None and "goedkoper" not in f[x]
+                           for x in NAAM):
+        let_op.append(("Geen vergelijking met vroeger mogelijk", "te veel maanden met verlies"))
+    fpe = f.get("forward_kw")
+    if fpe and fpe >= FPE_SCHAAL[1]:
+        let_op.append((f"Forward P/E {_maal(fpe)}", "hoge waardering op de verwachte winst"))
+    if isinstance(f.get("kw"), dict) and f["kw"]["nu_verlies"]:
+        let_op.append(("Het bedrijf maakt nu verlies", "de laatste 12 maanden"))
     # winst die schommelt of net gesprongen is
     n_verlies = _verlies_maanden(f)
     if n_verlies >= 6 or (len(moh) > 3 and moh[3] is False):
@@ -3758,14 +3855,13 @@ def punten(f: dict, s: dict) -> tuple:
         verw = f.get("winst_jr")
         if s.get("verzachting"):
             let_op.append(("Winst ver boven eigen gemiddelde",
-                           f"{p:.1f}× het gemiddelde, maar analisten verwachten ".replace(".", ",")
-                           + f"{_p(verw, 0, True)} volgend jaar: lijkt (deels) aan te houden"))
+                           f"{p:.1f}× het gemiddelde, analisten verwachten ".replace(".", ",")
+                           + f"{_p(verw, 0, True)} volgend jaar"))
         else:
             let_op.append(("Winst ver boven eigen gemiddelde: piek?",
                            f"{p:.1f}× het gemiddelde".replace(".", ",")
                            + (f", verwacht volgend jaar {_p(verw, 0, True)}" if verw is not None
-                              else f", je betaalt {_maal(f['kw_gem'])} de gemiddelde winst" if f.get("kw_gem")
-                              else "")))
+                              else f", Normalized P/E {_maal(f['kw_gem'])}" if f.get("kw_gem") else "")))
     elif "verdubbeld" in f.get("waarschuwingen", []):
         let_op.append(("Winst net verdubbeld: piek of blijvend?", ""))
     if s.get("stabiliteit_label") == "stabiel" and not (p is not None and p >= 1.5):
@@ -3780,16 +3876,16 @@ def punten(f: dict, s: dict) -> tuple:
     r = f.get("rendement_nu")
     if r is not None and r >= 0.15:
         sterk.append(("Hoog rendement op kapitaal", _p(r)))
-    p, n = _telling(pio)
-    if n >= 5 and p >= 7:
-        sterk.append(("Bedrijf wordt beter", f"{p} van {n} tests"))
-    elif n >= 5 and p <= 3:
-        let_op.append(("Bedrijf verslechtert", f"maar {p} van {n} tests"))
+    pg, pn = _telling(pio)
+    if pn >= 5 and pg >= 7:
+        sterk.append(("Bedrijf wordt beter", f"Piotroski {pg} van {pn}"))
+    elif pn >= 5 and pg <= 3:
+        let_op.append(("Bedrijf verslechtert", f"Piotroski maar {pg} van {pn}"))
     if f.get("kwartalen") and f.get("verslagen") == f["kwartalen"]:
         sterk.append(("Versloeg steeds de verwachtingen", f"{f['verslagen']} van {f['kwartalen']} kwartalen"))
     eg, og = f.get("eps_groei"), f.get("omzetgroei")
     if eg is not None and og is not None:
-        if og > 0 and eg >= 0.10 and eg >= og - 0.05 and eg <= og + 0.30:
+        if og > 0 and eg >= 0.10 and og - 0.05 <= eg <= og + 0.30:
             sterk.append(("Winst per aandeel groeit mee", f"{_p(eg, 0, True)} (omzet {_p(og, 0, True)})"))
         elif og > 0.05 and eg < 0:
             let_op.append(("Omzet groeit, winst per aandeel daalt",
@@ -3799,8 +3895,6 @@ def punten(f: dict, s: dict) -> tuple:
                            f"{_p(eg, 0, True)} tegen {_p(og, 0, True)}: besparing, inkoop of eenmalig?"))
     elif f.get("eps_omslag"):
         sterk.append(("Van verlies naar winst", "winst per aandeel nu positief"))
-    if f.get("peg") is not None and f["peg"] <= 1:
-        sterk.append(("Redelijke prijs voor de groei", f"prijs voor groei {f['peg']:.1f}".replace(".", ",")))
     # losse tests die er echt toe doen, in gewone taal
     if len(pio) > 6 and pio[6] is False:
         let_op.append(("Nieuwe aandelen uitgegeven", "jouw belang verwatert"))
@@ -3830,8 +3924,13 @@ def _tabel(rijen) -> str:
         for l, n, v in rijen) + "</table>"
 
 
+def _r(naam: str, hint: str = "") -> str:
+    """Naam in de cijfertabel, met een korte uitleg erachter."""
+    return naam + (f'<span class="fk-h">{hint}</span>' if hint else "")
+
+
 def _tests_html(titel, namen, tests) -> str:
-    """Regel 'Verbetering 8/9 · mist 1 ▾' die openklapt tot de lijst met ✓ en ✗."""
+    """Regel 'Piotroski F-score 4/9 · 5 gemist ▾' die openklapt tot de lijst met ✓ en ✗."""
     if not tests:
         return ""
     goed, n = _telling(tests)
@@ -3845,85 +3944,97 @@ def _tests_html(titel, namen, tests) -> str:
         f'{"" if t is not None else " (geen data)"}</span></div>'
         for naam, t in zip(namen, tests))
     return (f'<details class="fk-test"><summary style="display:flex;font-size:0.82rem;padding:2px 0;'
-            f'font-variant-numeric:tabular-nums"><span style="width:44%;opacity:0.7">{titel}</span>'
-            f'<span style="width:22%;text-align:right;font-weight:600">{goed}/{n}</span>'
-            f'<span style="width:34%;text-align:right;opacity:0.55;font-size:0.75rem">{rechts}</span></summary>'
+            f'font-variant-numeric:tabular-nums"><span style="width:48%;opacity:0.85">{titel}</span>'
+            f'<span style="width:20%;text-align:right;font-weight:600">{goed}/{n}</span>'
+            f'<span style="width:32%;text-align:right;opacity:0.55;font-size:0.75rem">{rechts}</span></summary>'
             f'<div style="padding:2px 0 6px 4px">{lijst}</div></details>')
 
 
 def cijfers_html(f: dict, mf) -> str:
     """De compacte cijfertabel achter 'Toon alle cijfers'."""
     fin = f.get("financieel")
+    gw = SCORE_GEWICHTEN
     delen = []
-    # waarde
+    # --- waarde ---
     rijen = []
-    for k in NAAM:
+    peg, krimp = forward_peg(f)
+    if peg is not None:
+        rijen.append((_r("Forward PEG", "prijs voor groei"), _komma(peg),
+                      f"{_komma(PEG_SCHAAL[0], 1)} of lager = top"))
+    elif krimp:
+        rijen.append((_r("Forward PEG", "prijs voor groei"), "–", "winst krimpt: telt als 0"))
+    if f.get("forward_kw"):
+        rijen.append((_r("Forward P/E", "× verwachte winst"), _maal(f["forward_kw"]),
+                      f"{FPE_SCHAAL[0]} of lager = top"))
+    for k in ("kw", "ev_ebit", "p_fcf", "p_b"):
         v = f.get(k)
         if not isinstance(v, dict):
             continue
+        label = _r(*NAAM[k])
         if v["nu"] is None:
-            rijen.append((NAAM[k], "–", "verlies" if v["nu_verlies"] else "geen cijfers"))
+            rijen.append((label, "–", "verlies" if v["nu_verlies"] else "geen cijfers"))
         else:
-            rijen.append((NAAM[k], _maal(v["nu"]),
+            rijen.append((label, _maal(v["nu"]),
                           f"normaal {_maal(v['normaal'])}" if "goedkoper" in v else "geen vergelijking"))
-    if f.get("forward_kw"):
-        rijen.append(("Je betaalt × verwachte winst", _maal(f["forward_kw"]),
-                      f"prijs voor groei {f['peg']:.1f}".replace(".", ",") if f.get("peg") is not None else ""))
-    if mf:
-        rijen.append(("Goedkoop + rendabel", f"#{mf[0]}", f"van {mf[1]}"))
     if f.get("kw_gem"):
-        rijen.insert(1, ("Je betaalt × gemiddelde winst", _maal(f["kw_gem"]),
-                         f"gem. {f['winst_gem_jaren']} jaar"))
+        rijen.append((_r("Normalized P/E", "× gem. winst"), _maal(f["kw_gem"]),
+                      f"gem. {f['winst_gem_jaren']} jaar, telt niet mee"))
+    if mf:
+        rijen.append((_r("Magic Formula", "goedkoop + rendabel"), f"#{mf[0]}", f"van {mf[1]}, telt niet mee"))
     if rijen:
         voet = (f"Normaal = mediaan van de maanden met winst in de afgelopen {WAARDE_HISTORIE_JAREN} jaar."
                 + (f" Cijfers: {f['bron_nu']}." if f.get("bron_nu") else "")
-                + (f" × {' en × '.join(f['reserve'])} nu uit Yahoo's eigen samenvatting (jaarcijfers ontbraken)."
+                + (f" Deels uit Yahoo's eigen samenvatting ({' en '.join(f['reserve'])}), jaarcijfers ontbraken."
                    if f.get("reserve") else ""))
-        delen.append(f'<div class="fk-sec">Waarde</div>{_tabel(rijen)}<div class="fk-voet">{voet}</div>')
-    # groei
-    verwacht, bron = verwachte_groei(f)
+        delen.append(f'<div class="fk-sec">Waarde · {gw["waarde"]:.0%}</div>{_tabel(rijen)}'
+                     f'<div class="fk-voet">{voet}</div>')
+    # --- groei ---
     rijen = []
-    if f.get("ingeprijsd") is not None:
-        rijen.append(("Ingeprijsd door markt", f.get("ingeprijsd_teken", "") + _p(f["ingeprijsd"], 0, True),
-                      f"op winst: {f.get('ingeprijsd_reden', '')}" if f.get("ingeprijsd_basis") == "winst"
-                      else "op vrije kasstroom"))
-    if verwacht is not None and bron == "analisten":
-        rijen.append(("Verwacht (omzet)", _p(verwacht, 0, True), "analisten"))
+    vo = verwachte_omzetgroei(f)
+    if vo is not None:
+        rijen.append(("Omzetgroei verwacht", _p(vo, 0, True), "analisten"))
     if f.get("omzetgroei") is not None:
-        rijen.append(("Werkelijk (omzet)", _p(f["omzetgroei"], 0, True),
+        rijen.append(("Omzetgroei werkelijk", _p(f["omzetgroei"], 0, True),
                       f.get("omzetgroei_bron") or "afgelopen periode"))
+    if f.get("winst_jr") is not None:
+        rijen.append(("EPS-groei verwacht", _p(f["winst_jr"], 0, True), "analisten"))
     if f.get("eps_groei") is not None:
-        rijen.append(("Werkelijk (winst per aandeel)", _p(f["eps_groei"], 0, True),
+        rijen.append(("EPS-groei werkelijk", _p(f["eps_groei"], 0, True),
                       f.get("eps_groei_bron") or "afgelopen periode"))
     elif f.get("eps_omslag"):
-        rijen.append(("Werkelijk (winst per aandeel)", "omslag", "van verlies naar winst"))
+        rijen.append(("EPS-groei werkelijk", "omslag", "van verlies naar winst"))
+    if f.get("ingeprijsd") is not None:
+        rijen.append((_r("Ingeprijsd door markt", "reverse DCF"),
+                      f.get("ingeprijsd_teken", "") + _p(f["ingeprijsd"], 0, True),
+                      f"op winst: {f.get('ingeprijsd_reden', '')}" if f.get("ingeprijsd_basis") == "winst"
+                      else "op vrije kasstroom"))
     if f.get("kwartalen"):
-        rijen.append(("Verwachting verslagen", f"{f['verslagen']}/{f['kwartalen']}", "kwartalen"))
+        rijen.append(("Verwachting verslagen", f"{f['verslagen']}/{f['kwartalen']}", "kwartalen, telt niet mee"))
     if rijen:
-        delen.append(f'<div class="fk-sec">Groei per jaar</div>{_tabel(rijen)}')
-    # kwaliteit
+        delen.append(f'<div class="fk-sec">Groei · {gw["groei"]:.0%}</div>{_tabel(rijen)}')
+    # --- kwaliteit ---
     rijen = []
-    marges = [f.get(f"marge_{m}") for m in ("bruto", "operationeel", "netto")]
+    marges = [f.get(f"marge_{m}") for m in MARGE_SCHAAL]
     if any(m is not None for m in marges):
-        trends = [t for t in (f.get(f"marge_{m}_trend") for m in ("bruto", "operationeel", "netto"))
-                  if t is not None]
-        richting = ("alle stijgend" if trends and all(t == 1 for t in trends)
-                    else "alle dalend" if trends and all(t == -1 for t in trends)
-                    else f"{sum(t == 1 for t in trends)} van {len(trends)} stijgend" if trends else "")
-        rijen.append(("Marge bruto / oper. / netto",
-                      "/".join("–" if m is None else f"{m * 100:.0f}" for m in marges) + "%", richting))
+        top = "/".join(f"{hi * 100:.0f}" for _, hi in MARGE_SCHAAL.values())
+        rijen.append(("Marges bruto / oper. / netto",
+                      "/".join("–" if m is None else f"{m * 100:.0f}" for m in marges) + "%", f"top = {top}%"))
+    trends = [t for t in (f.get(f"marge_{m}_trend") for m in MARGE_SCHAAL) if t is not None]
+    if trends:
+        rijen.append(("Margetrend", f"{sum(t == 1 for t in trends)}/{len(trends)}", "stijgend t.o.v. vorig jaar"))
     if f.get("rendement_nu") is not None:
-        rijen.append(("Rendement op vermogen" if fin else "Rendement op kapitaal", _p(f["rendement_nu"]),
-                      f"bereik {_p(f['rendement_min'])} tot {_p(f['rendement_max'])}"))
+        rijen.append((_r("ROE", "rendement op eigen vermogen") if fin else _r("ROIC", "rendement op kapitaal"),
+                      _p(f["rendement_nu"]), f"{ROIC_TOP:.0%} of hoger = top"))
     if f.get("r40") is not None:
-        rijen.append(("Rule of 40 (software)", f"{f['r40'] * 100:.0f}",
+        rijen.append((_r("Rule of 40", "software"), f"{f['r40'] * 100:.0f}",
                       f"groei {_p(f['r40_groei'])} + marge {_p(f['r40_marge'])}"))
     tests = "".join(_tests_html(titel, namen, f.get(sleutel)) for titel, namen, sleutel in (
-        ("Verbetering", PIOTROSKI_NAMEN, "piotroski"),
-        *([] if f.get("r40") is not None else [("Groeikwaliteit", MOHANRAM_NAMEN, "mohanram")])))
+        ("Piotroski F-score", PIOTROSKI_NAMEN, "piotroski"),
+        *([] if f.get("r40") is not None else [("Mohanram G-score", MOHANRAM_NAMEN, "mohanram")])))
     if rijen or tests:
-        delen.append(f'<div class="fk-sec">Kwaliteit</div>{_tabel(rijen) if rijen else ""}{tests}')
-    # stabiliteit
+        delen.append(f'<div class="fk-sec">Kwaliteit · {gw["kwaliteit"]:.0%}</div>'
+                     f'{_tabel(rijen) if rijen else ""}{tests}')
+    # --- stabiliteit ---
     rijen = []
     p = f.get("piekfactor")
     if p is not None:
@@ -3940,15 +4051,16 @@ def cijfers_html(f: dict, mf) -> str:
     if f.get("verlies_maanden") is not None:
         rijen.append(("Maanden met verlies", f"{f['verlies_maanden']}/{f.get('maanden', 36)}", "afgelopen 3 jaar"))
     if rijen:
-        delen.append(f'<div class="fk-sec">Stabiliteit</div>{_tabel(rijen)}')
-    # veiligheid
+        delen.append(f'<div class="fk-sec">Stabiliteit · {gw["stabiliteit"]:.0%}</div>{_tabel(rijen)}')
+    # --- veiligheid ---
     z = f.get("altman")
     if z is not None:
         oordeel = "veilig boven 3" if z > 2.99 else "grijs gebied 1,8–3" if z >= 1.81 else "verhoogd onder 1,8"
-        delen.append('<div class="fk-sec">Veiligheid</div>'
-                     + _tabel([("Faillissementsrisico", f"{z:.1f}".replace(".", ","), oordeel)]))
+        delen.append(f'<div class="fk-sec">Veiligheid · {gw["veiligheid"]:.0%}</div>'
+                     + _tabel([(_r("Altman Z-score", "faillissementsrisico"),
+                                f"{z:.1f}".replace(".", ","), oordeel)]))
     elif fin:
-        delen.append('<div class="fk-sec">Veiligheid</div><div class="fk-voet">'
+        delen.append(f'<div class="fk-sec">Veiligheid · {gw["veiligheid"]:.0%}</div><div class="fk-voet">'
                      "Niet te meten bij banken en verzekeraars.</div>")
     return "".join(delen) or '<div class="fk-voet">Geen cijfers beschikbaar.</div>'
 
@@ -3982,20 +4094,23 @@ def fund_kaart_html(rang: int, naam: str, f: dict, s: dict, mom, mf, koers: str 
     mom_tekst = "" if mom is None else f" · 1 mnd {_pct_nl(mom, 1)}{' ↗' if mom > 0 else ' ↘'}"
     groeiregel = ""
     op_winst = " (op winst)" if f.get("ingeprijsd_basis") == "winst" else ""
-    if ing is not None and verwacht is not None and s.get("groei_label") in LABEL_KLEUR:
+    lab = s.get("dcf_label")
+    if ing is not None and verwacht is not None and lab in LABEL_KLEUR:
         groeiregel = (f'<div style="font-size:0.8rem;margin-top:5px;opacity:0.85">Markt rekent op '
                       f'<b>{teken}{_p(ing, 0, True)}</b>{op_winst} · verwacht <b style="color:'
-                      f'{KLEUR[LABEL_KLEUR[s["groei_label"]]][0]}">{_p(verwacht, 0, True)}</b> per jaar</div>')
+                      f'{KLEUR[LABEL_KLEUR[lab]][0]}">{_p(verwacht, 0, True)}</b> per jaar</div>')
     chips = []
     for deel, titel in (("waarde", "Waarde"), ("groei", "Groei"), ("kwaliteit", "Kwaliteit")):
-        lab = s.get(f"{deel}_label")
-        if lab:
-            chips.append(_chip(f"{titel}: {GROEI_TEKST.get(lab, lab) if deel == 'groei' else lab}",
-                               LABEL_KLEUR[lab]))
+        lab_ = s.get(f"{deel}_label")
+        if lab_:
+            chips.append(_chip(f"{titel}: {lab_}", LABEL_KLEUR[lab_]))
     if s.get("stabiliteit_label"):
         chips.append(_chip(f"Winst: {s['stabiliteit_label']}", LABEL_KLEUR[s["stabiliteit_label"]]))
     if s.get("veiligheid_label"):
         chips.append(_chip(s["veiligheid_label"].capitalize(), LABEL_KLEUR[s["veiligheid_label"]]))
+    deelscores = "".join(
+        f'<div><span>{titel}</span><b style="color:{KLEUR[_kleur_score(s.get(k))][0]}">'
+        f'{"–" if s.get(k) is None else f"{s[k]:.0f}"}</b></div>' for k, titel in DEELSCORES)
     kop = (f'<div style="display:flex;align-items:center;gap:8px">'
            f'<span style="opacity:0.45;font-size:0.75rem;width:14px;flex-shrink:0">{rang}</span>'
            f'<div style="flex:1;min-width:0"><div style="display:flex;gap:6px;align-items:baseline">'
@@ -4006,7 +4121,8 @@ def fund_kaart_html(rang: int, naam: str, f: dict, s: dict, mom, mf, koers: str 
            + f'</div><div style="font-size:0.78rem;opacity:0.6">'
            f'{html.escape(f["ticker"])}{mom_tekst}</div></div>{cirkel}'
            f'<span class="fk-pijl" style="opacity:0.45;font-size:0.8rem">▾</span></div>'
-           f'{groeiregel}<div style="display:flex;flex-wrap:wrap;gap:4px;margin-top:6px">{"".join(chips)}</div>')
+           f'{groeiregel}<div style="display:flex;flex-wrap:wrap;gap:4px;margin-top:6px">{"".join(chips)}</div>'
+           f'<div class="fk-ds">{deelscores}</div>')
 
     # ---- uitgeklapt: sterke punten, aandachtspunten, en daaronder de cijfers ----
     if f.get("fout") and len(f) <= 2:
@@ -4026,33 +4142,38 @@ def fund_kaart_html(rang: int, naam: str, f: dict, s: dict, mom, mf, koers: str 
 
 
 HOE_LEES_IK_DIT = f"""
-**Eindscore (0–100)**: waarde {{w}}, kwaliteit {{k}}, groei {{g}}, stabiliteit {{s}}, veiligheid {{v}}. Ontbreekt een onderdeel, dan tellen de andere naar verhouding zwaarder.
+**Eindscore (0–100)**: waarde {{w}}, kwaliteit {{k}}, groei {{g}}, stabiliteit {{s}}, veiligheid {{v}}. Op elk kaartje staan de vijf deelscores. Ontbreekt een onderdeel, dan tellen de andere naar verhouding zwaarder.
 
-**Waarde: "je betaalt X× ..."**: hoeveel jaar winst je betaalt voor het aandeel, en vergeleken met elke maand van de afgelopen {WAARDE_HISTORIE_JAREN} jaar ('normaal' = de mediaan). Lager dan normaal = goedkoper.
-- **Je betaalt × de winst** = koers/winst (K/W, P/E)
-- **Je betaalt × bedrijfswinst** = ondernemingswaarde/bedrijfswinst (EV/EBIT): schulden tellen mee
-- **Je betaalt × kasstroom** = koers/vrije kasstroom (P/FCF): het geld dat overblijft na investeringen
-- **Je betaalt × boekwaarde** = koers/boekwaarde (P/B), alleen bij banken en verzekeraars
-- **Je betaalt × verwachte winst** = forward K/W: op de winst die analisten volgend jaar verwachten
-- **Prijs voor groei** = PEG: forward K/W gedeeld door de verwachte winstgroei. Rond 1 of lager is redelijk
-- **Goedkoop + rendabel** = Magic Formula (Greenblatt): rang binnen jouw lijst
+**Waarde**
+- **Forward PEG** ({_pct_cfg(WAARDE_GEWICHTEN['peg'])} van waarde): Forward P/E gedeeld door de verwachte winstgroei volgend jaar (in procenten). Hoeveel je betaalt voor elke procent groei. {str(PEG_SCHAAL[0]).replace('.', ',')} of lager = 100 punten, {str(PEG_SCHAAL[1]).replace('.', ',')} of hoger = 0, lineair ertussen. Verwachten analisten minder winst, dan telt hij als 0
+- **Forward P/E** ({_pct_cfg(WAARDE_GEWICHTEN['fpe'])}): koers ÷ verwachte winst volgend jaar. {FPE_SCHAAL[0]} of lager = 100, {FPE_SCHAAL[1]} of hoger = 0. Yahoo geeft hier geen historie van, daarom een vaste schaal
+- **P/E** ({_pct_cfg(WAARDE_GEWICHTEN['kw'])}): koers ÷ winst van de laatste 12 maanden
+- **Overnameprijs ÷ bedrijfswinst** ({_pct_cfg(WAARDE_GEWICHTEN['ev_ebit'])}, EV/EBIT): wat je betaalt om het hele bedrijf over te nemen (beurswaarde + schulden − kas), gedeeld door de winst uit de bedrijfsvoering
+- **Koers ÷ vrije kasstroom** ({_pct_cfg(WAARDE_GEWICHTEN['p_fcf'])}, P/FCF): het geld dat overblijft na investeringen. Bij bedrijven die zwaar investeren tijdelijk vertekend
+- **P/B**: koers ÷ boekwaarde, alleen bij banken en verzekeraars (vervangt dan de drie hierboven)
 
-**Groei**: *ingeprijsd* = de jaarlijkse groei van de vrije kasstroom die de koers rechtvaardigt (reverse DCF: {DCF_RENDEMENT:.0%} rendement, {DCF_JAREN} jaar, daarna {DCF_EINDGROEI:.1%}). Is de vrije kasstroom negatief, bijvoorbeeld omdat een bedrijf zwaar investeert in fabrieken of datacenters, dan rekent de code vanaf de winst; dan staat er *(op winst)*. Winst verdeelt grote investeringen over de jaren dat ze gebruikt worden, terwijl de vrije kasstroom ze in één keer aftrekt. Is ook de winst negatief, dan is er niets om vanaf te rekenen en staat er niets. *Verwacht* = omzetgroei volgend jaar volgens analisten. *Werkelijk (winst per aandeel)* = EPS jaar op jaar, net als de omzet per kwartaal t.o.v. een jaar eerder (officiële GAAP-cijfers, die vaak lager zijn dan de 'aangepaste' cijfers uit presentaties); telt niet mee in de score, wel in de sterke en aandachtspunten. *Werkelijk* = omzetgroei per kwartaal t.o.v. hetzelfde kwartaal een jaar eerder, gemiddeld over de laatste kwartalen (zonder kwartaalcijfers: gemiddeld per jaar). Verwacht hoger dan ingeprijsd = ruimte in de koers.
+P/E, overnameprijs en vrije kasstroom worden vergeleken met elke maand van de afgelopen {WAARDE_HISTORIE_JAREN} jaar ('normaal' = de mediaan). De score is het percentage van die maanden waarin het aandeel duurder was dan nu.
+
+Ter info, telt niet mee: **Normalized P/E** = koers ÷ de gemiddelde winst van de afgelopen jaren (Graham). Veel hoger dan de P/E betekent dat de winst nu tijdelijk hoog kan zijn. **Magic Formula** (Greenblatt) = rang binnen jouw lijst op goedkoop + rendabel.
+
+**Groei**
+- **Omzetgroei verwacht** ({_pct_cfg(GROEI_GEWICHTEN['omzet_verwacht'])}, analisten, volgend jaar) en **werkelijk** ({_pct_cfg(GROEI_GEWICHTEN['omzet_werkelijk'])}, per kwartaal t.o.v. een jaar eerder, gemiddeld over de laatste kwartalen): 0% of lager = 0 punten, {_pct_cfg(OMZETGROEI_TOP)} of hoger = 100
+- **EPS-groei** (winst per aandeel) **verwacht** ({_pct_cfg(GROEI_GEWICHTEN['eps_verwacht'])}) en **werkelijk** ({_pct_cfg(GROEI_GEWICHTEN['eps_werkelijk'])}): 0% = 0 punten, {_pct_cfg(EPSGROEI_TOP)} of hoger = 100. Officiële GAAP-cijfers; van verlies naar winst telt als 100
+- **Verwacht vs. ingeprijsd** ({_pct_cfg(GROEI_GEWICHTEN['dcf'])}): *ingeprijsd* = de jaarlijkse groei van de vrije kasstroom die de koers rechtvaardigt (reverse DCF: {DCF_RENDEMENT:.0%} rendement, {DCF_JAREN} jaar, daarna {_pct_cfg(DCF_EINDGROEI)}). Is de vrije kasstroom negatief, dan vanaf de winst (*op winst*). Verwacht hoger dan ingeprijsd = ruimte in de koers
 
 **Kwaliteit**
-- **Marges**: van elke 100 omzet wat er overblijft na inkoop (bruto), na alle bedrijfskosten (operationeel) en als winst (netto)
-- **Rendement op kapitaal** = ROIC (bedrijfswinst na belasting ÷ schuld + eigen vermogen); bij banken rendement op eigen vermogen (ROE). Boven 15% is sterk
-- **Verbetering** = Piotroski F-score: 9 tests of het bedrijf beter wordt dan vorig jaar. Tik erop voor de tests
-- **Groeikwaliteit** = Mohanram G-score: rendabel, stabiel en investeert. Benaderd met vaste drempels. Tik erop voor de tests
-- **Rule of 40** (alleen softwarebedrijven): omzetgroei + vrije-kasstroommarge over de laatste 12 maanden. 40 of meer is sterk, onder de 20 zwak. Bij software telt dit in de kwaliteitsscore in plaats van de groeikwaliteit
+- **Margeniveau** ({_pct_cfg(KWALITEIT_GEWICHTEN['margeniveau'])}): bruto 20% → 0 tot 75% → 100, operationeel 0% → 0 tot 65% → 100, netto 0% → 0 tot 55% → 100. De score is het gemiddelde van de drie
+- **Margetrend** ({_pct_cfg(KWALITEIT_GEWICHTEN['margetrend'])}): stijgen de marges t.o.v. vorig jaar
+- **ROIC** ({_pct_cfg(KWALITEIT_GEWICHTEN['roic'])}): bedrijfswinst na belasting ÷ (schuld + eigen vermogen); bij banken ROE. 0% = 0 punten, {ROIC_TOP:.0%} of hoger = 100
+- **Piotroski F-score** ({_pct_cfg(KWALITEIT_GEWICHTEN['piotroski'])}): 9 tests of het bedrijf beter wordt dan vorig jaar. Tik erop voor de tests
+- **Mohanram G-score** ({_pct_cfg(KWALITEIT_GEWICHTEN['mohanram'])}): rendabel, stabiel en investeert, met vaste drempels. Bij software vervangen door de **Rule of 40**: omzetgroei + vrije-kasstroommarge, 40 of meer is sterk
 
-**Stabiliteit**: is de winst van nu normaal, of een piek of dal? Drie metingen: de winst nu gedeeld door de gemiddelde winst van de afgelopen jaren (rond 1× = stabiel, 2,5× of meer = piek, ½× = dal), hoe sterk de nettomarge door de jaren schommelt, en het aantal maanden met verlies. Ligt de winst boven het gemiddelde maar verwachten analisten volgend jaar nog evenveel of meer winst, dan wordt de piekmeting tot de helft verzacht (bij een verwachte daling van 20% of meer niet). Niet helemaal, omdat analisten op een cyclische piek vaak te optimistisch zijn. Op het kaartje: *Winst: stabiel / wisselend / piekend / onrustig*. Bij waarde staat ook **Je betaalt × gemiddelde winst** (zoals Benjamin Graham deed bij cyclische bedrijven): is dat veel hoger dan × de winst van nu, dan lijkt het aandeel vooral goedkoop door een tijdelijk hoge winst.
+**Stabiliteit**: is de winst van nu normaal, of een piek of dal? Drie metingen: de winst nu gedeeld door de gemiddelde winst van de afgelopen jaren (rond 1× = stabiel, 2,5× of meer = piek), hoe sterk de nettomarge schommelt, en het aantal maanden met verlies. Verwachten analisten volgend jaar evenveel of meer winst, dan wordt de piekmeting tot de helft verzacht.
 
-**Veiligheid: faillissementsrisico** = Altman Z-score. Boven 3 veilig, 1,8–3 grijs gebied, daaronder verhoogd. Hoog risico kan ook hoge opbrengst betekenen.
+**Veiligheid: Altman Z-score** (faillissementsrisico). Boven 3 veilig, 1,8–3 grijs gebied, daaronder verhoogd.
 
 Cyclische bedrijven (bv. chips, grondstoffen) lijken op het hoogtepunt van hun cyclus vaak goedkoop, omdat de winst dan tijdelijk hoog is. Let daar op bij het aandachtspunt "winst schommelt sterk".
 """
-
 
 def render_fundamenteel(tickers: list, weights: dict, modus: str):
     """Ranglijst van losse aandelen op de eindscore, met per aandeel uitklapbare details."""
