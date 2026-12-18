@@ -4175,6 +4175,224 @@ Ter info, telt niet mee: **Normalized P/E** = koers ÷ de gemiddelde winst van d
 Cyclische bedrijven (bv. chips, grondstoffen) lijken op het hoogtepunt van hun cyclus vaak goedkoop, omdat de winst dan tijdelijk hoog is. Let daar op bij het aandachtspunt "winst schommelt sterk".
 """
 
+
+def _score_delen(f: dict) -> dict:
+    """Per blok de losse onderdelen: [(naam, score 0-100 of None, gewicht binnen het blok)].
+    Zelfde berekening als in scores(), maar met alle tussenstappen zichtbaar."""
+    peg, krimp = forward_peg(f)
+    hist = {k: (f[k]["goedkoper"] * 100 if isinstance(f.get(k), dict) and "goedkoper" in f[k] else None)
+            for k in ("kw", "ev_ebit", "p_fcf", "p_b")}
+    wg, gg, kg = WAARDE_GEWICHTEN, GROEI_GEWICHTEN, KWALITEIT_GEWICHTEN
+    waarde = [("Forward PEG", 0.0 if krimp else _lin(peg, PEG_SCHAAL[1], PEG_SCHAAL[0]), wg["peg"]),
+              ("Forward P/E", _lin(f.get("forward_kw"), FPE_SCHAAL[1], FPE_SCHAAL[0]), wg["fpe"]),
+              ("P/E (historie)", hist["kw"], wg["kw"]),
+              ("EV/EBIT (historie)", hist["ev_ebit"], wg["ev_ebit"]),
+              ("P/FCF (historie)", hist["p_fcf"], wg["p_fcf"]),
+              ("P/B (historie)", hist["p_b"], wg["p_b"])]
+    verwacht, _ = verwachte_groei(f)
+    ing = f.get("ingeprijsd")
+    eps_w = _lin(f.get("eps_groei"), 0.0, EPSGROEI_TOP)
+    if eps_w is None and f.get("eps_omslag"):
+        eps_w = 100.0
+    dcf = (_lin(verwacht - ing, -GROEI_BEREIK, GROEI_BEREIK)
+           if ing is not None and verwacht is not None else None)
+    groei = [("Omzetgroei verwacht", _lin(verwachte_omzetgroei(f), 0.0, OMZETGROEI_TOP), gg["omzet_verwacht"]),
+             ("Omzetgroei werkelijk", _lin(f.get("omzetgroei"), 0.0, OMZETGROEI_TOP), gg["omzet_werkelijk"]),
+             ("EPS-groei verwacht", _lin(f.get("winst_jr"), 0.0, EPSGROEI_TOP), gg["eps_verwacht"]),
+             ("EPS-groei werkelijk", eps_w, gg["eps_werkelijk"]),
+             ("Verwacht vs. ingeprijsd", dcf, gg["dcf"])]
+    pg, pn = _telling(f.get("piotroski"))
+    if f.get("r40") is not None:
+        gk_naam, gk = "Rule of 40", _lin(f["r40"], 0.0, 0.40)
+    else:
+        gm, gn = _telling(f.get("mohanram"))
+        gk_naam, gk = "Mohanram", (gm / gn * 100 if gn >= 4 else None)
+    trends = [t for t in (f.get(f"marge_{m}_trend") for m in MARGE_SCHAAL) if t is not None]
+    kwaliteit = [("Margeniveau", margeniveau(f), kg["margeniveau"]),
+                 ("Piotroski", pg / pn * 100 if pn >= 5 else None, kg["piotroski"]),
+                 (gk_naam, gk, kg["mohanram"]),
+                 ("ROE" if f.get("financieel") else "ROIC", _lin(f.get("rendement_nu"), 0.0, ROIC_TOP), kg["roic"]),
+                 ("Margetrend", 50 + 50 * sum(trends) / len(trends) if trends else None, kg["margetrend"])]
+    return {"Waarde": waarde, "Groei": groei, "Kwaliteit": kwaliteit}
+
+
+def _vinkjes(namen, tests) -> str:
+    return ", ".join(f"{'✓' if t else '✗' if t is False else '?'} {n}" for n, t in zip(namen, tests or []))
+
+
+def export_tekst(lijst: list, mf: dict, ranking, modus: str) -> str:
+    """Portefeuille met posities, plus alle cijfers en tussenstappen van de aandelenanalyse."""
+    nu = pd.Timestamp.now(tz="Europe/Amsterdam")
+    korte_naam = {"kw": "P/E", "ev_ebit": "EV/EBIT", "p_fcf": "P/FCF", "p_b": "P/B"}
+    regels = [
+        f"AANDELENANALYSE - export {nu:%d-%m-%Y %H:%M}",
+        f"Geanalyseerde lijst: {modus} ({len(lijst)} aandelen, gesorteerd op eindscore)",
+        "Weging eindscore: " + ", ".join(f"{k} {v:.0%}" for k, v in SCORE_GEWICHTEN.items()),
+        f"Forward PEG: {PEG_SCHAAL[0]} of lager = 100, {PEG_SCHAAL[1]} of hoger = 0. "
+        f"Forward P/E: {FPE_SCHAAL[0]} of lager = 100, {FPE_SCHAAL[1]} of hoger = 0.",
+        f"P/E, EV/EBIT, P/FCF (historie): score = % van de maanden in de afgelopen "
+        f"{WAARDE_HISTORIE_JAREN} jaar waarin het aandeel duurder was dan nu.",
+        f"Omzetgroei: 0% = 0, {OMZETGROEI_TOP:.0%} = 100. EPS-groei: 0% = 0, {EPSGROEI_TOP:.0%} = 100. "
+        f"Marges top: bruto/oper./netto " + "/".join(f"{hi:.0%}" for _, hi in MARGE_SCHAAL.values()) + ".",
+        "",
+    ]
+
+    # --- portefeuille ---------------------------------------------------------------
+    posities = aandelen_posities(ranking) if ranking is not None and not ranking.empty else []
+    regels.append("#" * 72)
+    if posities:
+        totaal = sum(p["waarde"] for p in posities)
+        regels.append(f"MIJN PORTEFEUILLE (aandelen & ETF's) - totaal {format_price(totaal, 'EUR')}, "
+                      f"{len(posities)} posities")
+        regels.append("#" * 72)
+        for p in posities:
+            r = p["rij"]
+            beweging = " | ".join(f"{lab} {_pct_nl(r[k], 1) if _getal(r.get(k)) else '–'}"
+                                  for lab, k in AANDELEN_PERIODES)
+            regels.append(f"- {r['naam']} ({p['ticker']}): {_aantal_nl(p['aantal'])} stuks x {hoofdprijs(r)} = "
+                          f"{format_price(p['waarde'], 'EUR')} ({p['waarde'] / totaal * 100:.1f}%) | {beweging}")
+        met_aantal = {p["ticker"] for p in posities}
+        zonder = [t for t in in_bezit if t not in met_aantal and not is_crypto(t)]
+        if zonder:
+            regels.append("In portefeuille zonder ingevuld aantal: " + ", ".join(zonder))
+    else:
+        regels.append("MIJN PORTEFEUILLE: geen posities met aantallen gevonden.")
+    regels.append("")
+
+    # --- analyse per aandeel --------------------------------------------------------
+    regels.append("#" * 72)
+    regels.append("ANALYSE PER AANDEEL")
+    regels.append("#" * 72)
+    for i, (f, s, mom) in enumerate(lijst, 1):
+        t = f["ticker"]
+        eind = s.get("eind")
+        bezit = "  [IN PORTEFEUILLE]" if t in in_bezit else ""
+        regels.append("=" * 72)
+        regels.append(f"#{i} {fetch_meta(t)['naam']} ({t}) - eindscore "
+                      f"{'–' if eind is None else f'{eind:.0f}'}{bezit}")
+        if f.get("fout") and len(f) <= 2:
+            regels += [f"Niet berekend: {f['fout']}", ""]
+            continue
+        try:
+            info = fetch_jaarcijfers(t)["info"]
+            regels.append(f"Sector: {info.get('sector') or '–'} / {info.get('industry') or '–'}")
+        except Exception:  # noqa: BLE001
+            pass
+        koers = _koers_tekst(ranking, t)
+        regels.append(f"Koers: {koers or '–'}" + ("" if mom is None else f" | 1 mnd {_pct_nl(mom, 1)}")
+                      + (f" | cijfers: {f['bron_nu']}" if f.get("bron_nu") else ""))
+        regels.append("Deelscores: " + " | ".join(
+            f"{titel} {'–' if s.get(k) is None else f'{s[k]:.0f}'}" for k, titel in DEELSCORES))
+        labels = [f"{d} {s[f'{d}_label']}" for d in ("waarde", "groei", "kwaliteit", "stabiliteit",
+                                                      "veiligheid") if s.get(f"{d}_label")]
+        if labels:
+            regels.append("Labels: " + ", ".join(labels))
+
+        # scores per onderdeel, met het gewicht binnen het blok (na herschalen)
+        regels.append("Scores per onderdeel (gewicht binnen blok):")
+        for blok, onderdelen in _score_delen(f).items():
+            tot = sum(gw for _, sc, gw in onderdelen if sc is not None)
+            stukken = [f"{naam} {'–' if sc is None else f'{sc:.0f}'}"
+                       + ("" if sc is None or not tot else f" ({gw / tot:.0%})")
+                       for naam, sc, gw in onderdelen if not (sc is None and naam.startswith("P/B"))]
+            regels.append(f"  {blok}: " + " | ".join(stukken))
+
+        # waarde
+        peg, krimp = forward_peg(f)
+        w = [f"Forward PEG {'0 punten (winst krimpt)' if krimp else _komma(peg) if peg is not None else '–'}",
+             f"Forward P/E {_maal(f.get('forward_kw'))}"]
+        for k in ("kw", "ev_ebit", "p_fcf", "p_b"):
+            v = f.get(k)
+            if not isinstance(v, dict):
+                continue
+            if v["nu"] is None:
+                w.append(f"{korte_naam[k]} {'verlies' if v['nu_verlies'] else '–'}")
+            elif "goedkoper" in v:
+                w.append(f"{korte_naam[k]} {_maal(v['nu'])} (normaal {_maal(v['normaal'])}, "
+                         f"bereik {_maal(v['min'])}-{_maal(v['max'])}, "
+                         f"{v['goedkoper'] * 100:.0f}% v.d. maanden duurder, {v['verlies']} mnd verlies)")
+            else:
+                w.append(f"{korte_naam[k]} {_maal(v['nu'])} (geen vergelijking, {v['verlies']} mnd verlies)")
+        if f.get("kw_gem"):
+            w.append(f"Normalized P/E {_maal(f['kw_gem'])} (gem. {f.get('winst_gem_jaren')} jaar)")
+        if mf.get(t):
+            w.append(f"Magic Formula #{mf[t][0]} van {mf[t][1]}")
+        if f.get("reserve"):
+            w.append("deels uit Yahoo-samenvatting: " + ", ".join(f["reserve"]))
+        regels.append("Waarde: " + " | ".join(w))
+
+        # groei
+        g = [f"omzet verwacht volgend jaar {_p(f.get('omzet_jr'), 0, True)}",
+             f"omzet dit jaar {_p(f.get('omzet_dit_jr'), 0, True)}",
+             f"omzet volgend kwartaal {_p(f.get('omzet_kw'), 0, True)}",
+             f"omzet werkelijk {_p(f.get('omzetgroei'), 0, True)} ({f.get('omzetgroei_bron') or '–'})",
+             f"EPS verwacht volgend jaar {_p(f.get('winst_jr'), 0, True)}",
+             f"EPS dit jaar {_p(f.get('winst_dit_jr'), 0, True)}",
+             f"EPS volgend kwartaal {_p(f.get('winst_kw'), 0, True)}"]
+        if f.get("eps_groei") is not None:
+            g.append(f"EPS werkelijk {_p(f['eps_groei'], 0, True)} ({f.get('eps_groei_bron') or '–'})")
+        elif f.get("eps_omslag"):
+            g.append("EPS werkelijk: omslag van verlies naar winst")
+        if f.get("ingeprijsd") is not None:
+            g.append(f"ingeprijsd {f.get('ingeprijsd_teken', '')}{_p(f['ingeprijsd'], 0, True)} "
+                     f"(op {f.get('ingeprijsd_basis', '–')}"
+                     + (f", {f['ingeprijsd_reden']}" if f.get("ingeprijsd_reden") else "")
+                     + f"; verwachting {s.get('dcf_label', '–')} dan ingeprijsd)")
+        if f.get("kwartalen"):
+            g.append(f"verwachting verslagen {f['verslagen']}/{f['kwartalen']} kwartalen")
+        regels.append("Groei: " + " | ".join(g))
+
+        # kwaliteit
+        mn = margeniveau(f)
+        marge_delen = []
+        for m, (lo, hi) in MARGE_SCHAAL.items():
+            sc = _lin(f.get(f"marge_{m}"), lo, hi)
+            trend = {1: "stijgend", 0: "gelijk", -1: "dalend"}.get(f.get(f"marge_{m}_trend"), "–")
+            marge_delen.append(f"{m} {_p(f.get(f'marge_{m}'))} (score {'–' if sc is None else f'{sc:.0f}'}, {trend})")
+        kw = ["marges: " + ", ".join(marge_delen) + f" -> margeniveau {'–' if mn is None else f'{mn:.0f}'}"]
+        if f.get("rendement_nu") is not None:
+            kw.append(f"{'ROE' if f.get('financieel') else 'ROIC'} {_p(f['rendement_nu'])} "
+                      f"(bereik {_p(f.get('rendement_min'))} tot {_p(f.get('rendement_max'))})")
+        if f.get("r40") is not None:
+            kw.append(f"Rule of 40: {f['r40'] * 100:.0f} (groei {_p(f['r40_groei'])} + "
+                      f"FCF-marge {_p(f['r40_marge'])})")
+        regels.append("Kwaliteit: " + " | ".join(kw))
+        if f.get("piotroski"):
+            pg, pn = _telling(f["piotroski"])
+            regels.append(f"  Piotroski {pg}/{pn}: " + _vinkjes(PIOTROSKI_NAMEN, f["piotroski"]))
+        if f.get("mohanram"):
+            gm, gn = _telling(f["mohanram"])
+            regels.append(f"  Mohanram {gm}/{gn}: " + _vinkjes(MOHANRAM_NAMEN, f["mohanram"]))
+
+        # stabiliteit en veiligheid
+        sb = []
+        if f.get("piekfactor") is not None:
+            sb.append(f"winst nu {_maal(f['piekfactor'])} het gemiddelde")
+            if s.get("verzachting"):
+                sb.append(f"piek {s['verzachting'] * 100:.0f}% verzacht")
+        elif f.get("gem_negatief"):
+            sb.append("gemiddeld verlies")
+        if f.get("marge_spreiding") is not None:
+            sb.append(f"schommeling nettomarge ±{f['marge_spreiding'] * 100:.0f} pt")
+        if f.get("verlies_maanden") is not None:
+            sb.append(f"{f['verlies_maanden']}/{f.get('maanden', 36)} maanden verlies")
+        if f.get("waarschuwingen"):
+            sb.append("signalen: " + ", ".join(f["waarschuwingen"]))
+        if sb:
+            regels.append("Stabiliteit: " + " | ".join(sb))
+        if f.get("altman") is not None:
+            regels.append(f"Veiligheid: Altman Z {f['altman']:.1f}")
+        elif f.get("financieel"):
+            regels.append("Veiligheid: niet te meten (bank/verzekeraar)")
+
+        sterk, let_op = punten(f, s)
+        if sterk:
+            regels.append("Sterke punten: " + "; ".join(t_ + (f" ({sub})" if sub else "") for t_, sub in sterk))
+        if let_op:
+            regels.append("Aandachtspunten: " + "; ".join(t_ + (f" ({sub})" if sub else "") for t_, sub in let_op))
+        regels.append("")
+    return "\n".join(regels)
+
 def render_fundamenteel(tickers: list, weights: dict, modus: str):
     """Ranglijst van losse aandelen op de eindscore, met per aandeel uitklapbare details."""
     aandelen = [t for t in tickers if str(fetch_meta(t).get("soort") or "").upper() != "ETF"]
@@ -4206,6 +4424,11 @@ def render_fundamenteel(tickers: list, weights: dict, modus: str):
         fund_kaart_html(i + 1, fetch_meta(f["ticker"])["naam"], f, s, m, mf.get(f["ticker"]),
                         _koers_tekst(ranking, f["ticker"]))
         for i, (f, s, m) in enumerate(lijst))), unsafe_allow_html=True)
+        st.download_button(
+        "⬇️ Exporteer alle cijfers (.txt)", data=export_tekst(lijst, mf, ranking, modus),
+        file_name=f"aandelenanalyse_{modus}_{pd.Timestamp.now(tz='Europe/Amsterdam'):%Y%m%d_%H%M}.txt",
+        mime="text/plain", key="fund_export",
+    )
     g = SCORE_GEWICHTEN
     if st.toggle("Hoe lees ik dit?", key="fund_uitleg"):
         st.markdown(HOE_LEES_IK_DIT.format(w=f"{g['waarde']:.0%}", k=f"{g['kwaliteit']:.0%}",
