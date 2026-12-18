@@ -4424,7 +4424,7 @@ def render_fundamenteel(tickers: list, weights: dict, modus: str):
         fund_kaart_html(i + 1, fetch_meta(f["ticker"])["naam"], f, s, m, mf.get(f["ticker"]),
                         _koers_tekst(ranking, f["ticker"]))
         for i, (f, s, m) in enumerate(lijst))), unsafe_allow_html=True)
-        st.download_button(
+    st.download_button(
         "⬇️ Exporteer alle cijfers (.txt)", data=export_tekst(lijst, mf, ranking, modus),
         file_name=f"aandelenanalyse_{modus}_{pd.Timestamp.now(tz='Europe/Amsterdam'):%Y%m%d_%H%M}.txt",
         mime="text/plain", key="fund_export",
