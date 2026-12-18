@@ -42,8 +42,7 @@ except ImportError:  # pragma: no cover
 
 DEFAULT_TICKERS = [
     # Aandelen & ETF's
-    "VWRL.AS", "AMZN", "NOW", "BESI.AS", "BSX", "MU", "NFLX", "MSTR", "PATH",
-    "NBIS", "GOOGL", "NVDA", "APP",
+    "VWRL.AS", "BESI.AS", "MU", "NFLX", "MSTR", "GOOGL", "NVDA", "VRT",
     # Crypto (Yahoo gebruikt bij naamconflicten een nummer, bv. HYPE32196-USD)
     "BTC-USD", "ETH-USD", "SOL-USD", "ADA-USD", "HYPE32196-USD",
     "NEAR-USD", "AAVE-USD", "INJ-USD", "VIRTUAL-USD", "LIT39125-USD",
@@ -54,17 +53,17 @@ DEFAULT_TICKERS = [
 DEFAULT_WATCHLIST = [
     # Gevraagd
     "ASML.AS", "NVDA", "BABA", "META",
-    # Rest van de 'Magnificent 7' (AMZN zit al in je portefeuille)
-    "AAPL", "MSFT", "GOOGL", "TSLA",
+    # Rest van de 'Magnificent 7'
+    "AAPL", "MSFT", "GOOGL", "TSLA", "AMZN",
     # Uit je portefeuille gehaald, maar nog wel volgen
-    "ACHR", "ONDO-USD",
+    "ACHR", "ONDO-USD", "BSX", "PATH", "NBIS", "APP",
     # Grootste bedrijven ter wereld naar beurswaarde (top 20)
     "AVGO", "TSM", "BRK-B", "LLY", "WMT", "JPM", "2222.SR", "V", "ORCL",
     "0700.HK", "XOM", "MA", "JNJ",
     # Uit je TradingView-lijst
     "ASM.AS", "HIMS", "LMND", "CRM", "AMD", "NOW", "PLTR", "LTC-USD",
     # AI, chips & datacenters
-    "000660.KS", "005930.KS", "8035.T", "6857.T", "AMAT", "LRCX", "ANET", "VRT", "SU.PA", "MOD",
+    "000660.KS", "005930.KS", "8035.T", "6857.T", "AMAT", "LRCX", "ANET", "SU.PA", "MOD",
     # Kernenergie & stroom voor AI
     "CEG", "VST", "GEV", "CCJ", "ENR.DE", "RR.L", "OKLO", "SMR",
     # Quantum, ruimtevaart, drones & robotica
@@ -76,8 +75,8 @@ DEFAULT_WATCHLIST = [
 # Aantal stukken per aandeel/ETF in je portefeuille (uit DEGIRO). In de app kun je ze
 # aanpassen onder 'Aantallen aanpassen'; daar staat ook de regel om hier te plakken.
 DEFAULT_AANTALLEN = {
-    "VWRL.AS": 55, "BESI.AS": 2, "MU": 1, "NFLX": 6, "MSTR": 17, "GOOGL": 1, "NVDA": 30, 
-    }
+    "VWRL.AS": 55, "BESI.AS": 2, "MU": 1, "NFLX": 6, "MSTR": 17, "GOOGL": 1, "NVDA": 30, "VRT": 1,
+}
 
 
 # Sector- en thema-ETF's: altijd bovenaan de stijgers & dalers in de watchlist
